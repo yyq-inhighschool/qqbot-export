@@ -1,0 +1,97 @@
+// 内部状态：心情 / 精力 / 耐心
+// 设计原则：
+//   1) 状态是"量"，会随时间衰减/恢复，也会被事件改变
+//   2) 状态真的影响行为（回复长短、语气、延迟），不是摆设
+//   3) 持久化到文件，所以它"记得自己昨天什么状态"
+import fs from 'node:fs';
+
+const FILE = '/opt/qqstack/memory/state.json';
+
+const DEFAULT = {
+  mood: 55,        // 心情 0-100
+  energy: 70,      // 精力 0-100
+  patience: 65,    // 耐心 0-100
+  updatedAt: Date.now(),
+  note: '',        // 最近一次状态变化的原因（给日志用）
+  events: 0,       // 累计交互次数
+};
+
+export function loadState() {
+  try { return { ...DEFAULT, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; }
+  catch { return { ...DEFAULT }; }
+}
+
+export function saveState(s) {
+  s.updatedAt = Date.now();
+  try { fs.writeFileSync(FILE, JSON.stringify(s, null, 2)); } catch {}
+  // 留痕：每次变化都记一行，供观察走势
+  try {
+    fs.appendFileSync('/opt/qqstack/memory/state-history.jsonl',
+      JSON.stringify({ t: s.updatedAt, mood: s.mood, energy: s.energy, patience: s.patience, note: s.note || '' }) + '\n');
+  } catch {}
+  return s;
+}
+
+const clamp = (v) => Math.max(0, Math.min(100, Math.round(v)));
+
+// 时间漂移：精力恢复，心情/耐心向基线回归
+export function drift(s, now = Date.now()) {
+  const hours = Math.max(0, (now - (s.updatedAt || now)) / 3600000);
+  if (hours <= 0) return s;
+  s.energy = clamp(s.energy + hours * 2.0);          // 每小时恢复 2
+  s.mood = clamp(s.mood + (55 - s.mood) * Math.min(1, hours * 0.15));   // 向 55 回归
+  s.patience = clamp(s.patience + (65 - s.patience) * Math.min(1, hours * 0.15));
+  return s;
+}
+
+// 简单情绪判定（不调模型，零成本）
+const POS = ['哈哈', '谢谢', '厉害', '牛', '好棒', '喜欢', '爱你', '开心', '好耶', '赞', '可以的', '不错', '哈哈哈哈哈'];
+const NEG = ['傻', '滚', '烦', '闭嘴', '恶心', '无语', '垃圾', '蠢', '笨蛋', '讨厌', '别烦我', '不想理'];
+
+export function classify(text) {
+  const t = String(text);
+  let score = 0;
+  for (const w of POS) if (t.includes(w)) score += 1;
+  for (const w of NEG) if (t.includes(w)) score -= 1;
+  if (score > 0) return 'pos';
+  if (score < 0) return 'neg';
+  return 'neutral';
+}
+
+// 一次交互后的状态变化
+export function applyInteraction(s, text, replyLen, kind = 'reply') {
+  drift(s);
+  const c = classify(text);
+  s.events = (s.events || 0) + 1;
+
+  // 每说一句话都要耗精力；说得越长越累
+  s.energy = clamp(s.energy - (0.6 + Math.min(2, replyLen / 40)));
+
+  if (c === 'pos') { s.mood = clamp(s.mood + 6); s.patience = clamp(s.patience + 3); s.note = '被夸/聊得开心'; }
+  if (c === 'neg') { s.mood = clamp(s.mood - 9); s.patience = clamp(s.patience - 8); s.note = '被怼/被冒犯'; }
+  if (c === 'neutral') { s.mood = clamp(s.mood + 0.5); s.note = '普通聊天'; }
+
+  // 连续被冷落 / 长时间没人理：心情慢慢掉（由 drift 的回归抵不过）
+  if (kind === 'nudge') { s.patience = clamp(s.patience - 4); s.mood = clamp(s.mood - 2); s.note = '等了很久没人回'; }
+
+  return s;
+}
+
+// 状态对行为的调制
+export function behavior(s) {
+  const tired = s.energy < 35;
+  const grumpy = s.mood < 40 || s.patience < 40;
+  const happy = s.mood > 70;
+  return {
+    // 越累、越烦，回得越短
+    maxLen: tired || grumpy ? 45 : happy ? 90 : 70,
+    // 越累延迟越长（像人不想动）
+    extraDelayMs: tired ? 1200 : grumpy ? 600 : 0,
+    // 给模型看的状态描述
+    describe:
+      `你现在的状态：心情 ${s.mood}/100（${s.mood > 70 ? '不错' : s.mood < 40 ? '有点糟' : '一般'}），` +
+      `精力 ${s.energy}/100（${tired ? '很累' : s.energy > 75 ? '精神好' : '还行'}），` +
+      `耐心 ${s.patience}/100（${s.patience < 40 ? '快没耐心了' : s.patience > 75 ? '很包容' : '正常'}）。` +
+      (grumpy ? '今天的你不太想多解释，说话会更短更直接。' : happy ? '今天你心情不错，愿意多说两句。' : ''),
+  };
+}
